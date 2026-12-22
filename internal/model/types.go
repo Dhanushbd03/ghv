@@ -12,10 +12,11 @@ const (
 	StatusModified  FileStatus = "M"
 	StatusAdded     FileStatus = "A"
 	StatusDeleted   FileStatus = "D"
-	StatusRenamed   FileStatus = "R"
-	StatusCopied    FileStatus = "C"
-	StatusUntracked FileStatus = "U"
-	StatusUnknown   FileStatus = "?"
+	StatusRenamed    FileStatus = "R"
+	StatusCopied     FileStatus = "C"
+	StatusUntracked  FileStatus = "U"
+	StatusConflicted FileStatus = "!"
+	StatusUnknown    FileStatus = "?"
 )
 
 // DiffSide identifies which side of a diff a line belongs to.
@@ -44,10 +45,11 @@ type FileEntry struct {
 	Status       FileStatus
 	Additions    int
 	Deletions    int
-	IsBinary     bool
-	Viewed       bool
-	CommentCount int
-	Patch        string // Raw unified diff patch for this file (may be lazy-loaded)
+	IsBinary      bool
+	Viewed        bool
+	CommentCount  int
+	ConflictCount int    // Number of unresolved merge conflict blocks in the file
+	Patch         string // Raw unified diff patch for this file (may be lazy-loaded)
 }
 
 // Key uniquely identifies this file entry (differentiating staged vs unstaged copies of the same path).

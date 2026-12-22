@@ -3,6 +3,7 @@ package workbench
 import (
 	"context"
 	"fmt"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -165,6 +166,13 @@ func New(opts Options) *Model {
 		{ID: "stage_all", Label: "Git: Stage All Changes", Shortcut: "S"},
 		{ID: "unstage_all", Label: "Git: Unstage All Changes", Shortcut: "U"},
 		{ID: "edit_file", Label: "File: Edit Current File (Built-in Editor)", Shortcut: "e / Ctrl+E"},
+		{ID: "conflict_current", Label: "Merge Conflict: Accept Current Change", Shortcut: "Alt+1"},
+		{ID: "conflict_incoming", Label: "Merge Conflict: Accept Incoming Change", Shortcut: "Alt+2"},
+		{ID: "conflict_both", Label: "Merge Conflict: Accept Both Changes", Shortcut: "Alt+3"},
+		{ID: "conflict_all_current", Label: "Merge Conflict: Accept All Current Changes", Shortcut: ""},
+		{ID: "conflict_all_incoming", Label: "Merge Conflict: Accept All Incoming Changes", Shortcut: ""},
+		{ID: "conflict_next", Label: "Merge Conflict: Go to Next Conflict", Shortcut: "F7"},
+		{ID: "conflict_prev", Label: "Merge Conflict: Go to Previous Conflict", Shortcut: "Shift+F7"},
 		{ID: "next_change", Label: "Diff: Go to Next Change", Shortcut: "F7"},
 		{ID: "prev_change", Label: "Diff: Go to Previous Change", Shortcut: "Shift+F7"},
 		{ID: "find", Label: "Find in Diff", Shortcut: "Ctrl+F"},
@@ -345,6 +353,8 @@ func (m *Model) openFileTab(entryKey string, pin bool) tea.Cmd {
 	if entry, ok := m.findFileEntry(entryKey); ok {
 		title = path.Base(entry.Path)
 		switch entry.Section {
+		case "Merge Changes":
+			title += " (Conflict)"
 		case "Staged Changes":
 			title += " (Index)"
 		case "Changes":
@@ -381,7 +391,24 @@ func (m *Model) activateFileInEditor(entryKey string) tea.Cmd {
 	if m.source == nil {
 		return nil
 	}
-	entry, _ := m.findFileEntry(entryKey)
+	entry, hasEntry := m.findFileEntry(entryKey)
+	// For conflicted files in Merge Changes, open directly in the built-in conflict editor
+	// jumped to the first conflict block so resolution helpers are immediately available.
+	if hasEntry && (entry.Section == "Merge Changes" || entry.Status == model.StatusConflicted) {
+		if st, ok := m.source.(model.StageableSource); ok {
+			absPath := st.ResolveAbsPath(entry.Path)
+			if err := m.codeEd.LoadFile(m.source.Subtitle(), entry.Path, absPath, 1); err == nil {
+				m.codeEd.JumpNextConflict(m.editorBodyHeight())
+				if n := m.codeEd.ConflictCount(); n > 0 {
+					m.toastText = fmt.Sprintf("Merge conflict (%d): Alt+1 Current, Alt+2 Incoming, Alt+3 Both, Ctrl+S Save & Resolve", n)
+				} else {
+					m.toastText = "No conflict markers left — press Ctrl+S to save & mark resolved"
+				}
+				m.toastErr = false
+				return nil
+			}
+		}
+	}
 	var threads []model.ReviewThread
 	if rv, ok := m.source.(model.ReviewableSource); ok {
 		threads = rv.ThreadsForFile(entry.Path)
@@ -633,23 +660,15 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// 3b. Built-in In-Terminal Code Editor captures typing, Ctrl+S save, Esc exit.
 	if m.codeEd.Open {
 		switch key {
-		case "ctrl+s":
-			if err := m.codeEd.Save(); err != nil {
-				m.toastText = "Save failed: " + err.Error()
-				m.toastErr = true
-				return m, nil
+		case "f1":
+			var files []model.FileEntry
+			if m.source != nil {
+				files = m.source.Files()
 			}
-			m.toastText = "Saved " + path.Base(m.codeEd.RelPath)
-			m.toastErr = false
-			if st, ok := m.source.(model.StageableSource); ok {
-				return m, func() tea.Msg {
-					if err := st.Reload(context.Background()); err != nil {
-						return gitReloadedMsg{err: err}
-					}
-					return gitReloadedMsg{toast: "Saved " + path.Base(m.codeEd.RelPath)}
-				}
-			}
+			m.quickInput.Show(files, true)
 			return m, nil
+		case "ctrl+s":
+			return m, m.saveCodeEditorCmd()
 		case "esc":
 			m.codeEd.Close()
 			if st, ok := m.source.(model.StageableSource); ok {
@@ -1205,6 +1224,41 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		// 6. Breadcrumb / Editor Action Toolbar click (row 1).
 		if msg.X >= editorX && msg.Y == 1 && m.codeEd.Open {
 			relRight := m.width - msg.X
+			if m.codeEd.ConflictCount() > 0 {
+				// Toolbar: " [Alt+1 Cur] [Alt+2 Inc] [Alt+3 Both] [F7 Next] [Ctrl+S Save] [Esc] "
+				switch {
+				case relRight <= 7:
+					m.codeEd.Close()
+					if st, ok := m.source.(model.StageableSource); ok {
+						return m, func() tea.Msg {
+							if err := st.Reload(context.Background()); err != nil {
+								return gitReloadedMsg{err: err}
+							}
+							return gitReloadedMsg{toast: "Returned to Diff View"}
+						}
+					}
+				case relRight <= 21 && relRight > 7:
+					return m, m.saveCodeEditorCmd()
+				case relRight <= 31 && relRight > 21:
+					m.codeEd.JumpNextConflict(m.editorBodyHeight())
+				case relRight <= 44 && relRight > 31:
+					if m.codeEd.ResolveActive(diff.AcceptBoth) {
+						m.toastText = "Accepted both changes"
+						m.toastErr = false
+					}
+				case relRight <= 56 && relRight > 44:
+					if m.codeEd.ResolveActive(diff.AcceptIncoming) {
+						m.toastText = "Accepted incoming change"
+						m.toastErr = false
+					}
+				case relRight <= 68 && relRight > 56:
+					if m.codeEd.ResolveActive(diff.AcceptCurrent) {
+						m.toastText = "Accepted current change"
+						m.toastErr = false
+					}
+				}
+				return m, nil
+			}
 			switch {
 			case relRight <= 19:
 				m.codeEd.Close()
@@ -1219,17 +1273,7 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			case relRight <= 33 && relRight > 19:
 				m.codeEd.Undo()
 			case relRight <= 48 && relRight > 33:
-				if err := m.codeEd.Save(); err != nil {
-					m.toastText = "Save failed: " + err.Error()
-					m.toastErr = true
-				} else if st, ok := m.source.(model.StageableSource); ok {
-					return m, func() tea.Msg {
-						if err := st.Reload(context.Background()); err != nil {
-							return gitReloadedMsg{err: err}
-						}
-						return gitReloadedMsg{toast: "Saved " + path.Base(m.codeEd.RelPath)}
-					}
-				}
+				return m, m.saveCodeEditorCmd()
 			}
 			return m, nil
 		}
@@ -1277,7 +1321,10 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			relY := msg.Y - 2
 
 			if m.codeEd.Open {
-				m.codeEd.ClickAt(relX, relY)
+				if action := m.codeEd.ClickAt(relX, relY); action != "" {
+					m.toastText = "Accepted " + action + " change"
+					m.toastErr = false
+				}
 				return m, nil
 			}
 
@@ -1464,6 +1511,43 @@ func (m *Model) executeCommand(id string) (tea.Model, tea.Cmd) {
 		if m.diffEd.Path != "" {
 			ln, _ := m.diffEd.CurrentLineCol()
 			return m, m.editFileCmd(m.diffEd.Path, ln)
+		}
+	case "conflict_current":
+		if m.codeEd.Open && m.codeEd.ResolveActive(diff.AcceptCurrent) {
+			m.toastText = "Accepted current change"
+			m.toastErr = false
+		}
+	case "conflict_incoming":
+		if m.codeEd.Open && m.codeEd.ResolveActive(diff.AcceptIncoming) {
+			m.toastText = "Accepted incoming change"
+			m.toastErr = false
+		}
+	case "conflict_both":
+		if m.codeEd.Open && m.codeEd.ResolveActive(diff.AcceptBoth) {
+			m.toastText = "Accepted both changes"
+			m.toastErr = false
+		}
+	case "conflict_all_current":
+		if m.codeEd.Open {
+			if n := m.codeEd.ResolveAll(diff.AcceptCurrent); n > 0 {
+				m.toastText = fmt.Sprintf("Accepted current change for all %d conflicts", n)
+				m.toastErr = false
+			}
+		}
+	case "conflict_all_incoming":
+		if m.codeEd.Open {
+			if n := m.codeEd.ResolveAll(diff.AcceptIncoming); n > 0 {
+				m.toastText = fmt.Sprintf("Accepted incoming change for all %d conflicts", n)
+				m.toastErr = false
+			}
+		}
+	case "conflict_next":
+		if m.codeEd.Open {
+			m.codeEd.JumpNextConflict(m.editorBodyHeight())
+		}
+	case "conflict_prev":
+		if m.codeEd.Open {
+			m.codeEd.JumpPrevConflict(m.editorBodyHeight())
 		}
 	case "next_change":
 		m.diffEd.JumpNextChange(m.editorBodyHeight())
@@ -1780,10 +1864,54 @@ func (m *Model) stageFileCmd(relPath string) tea.Cmd {
 		return nil
 	}
 	return func() tea.Msg {
+		if data, err := os.ReadFile(st.ResolveAbsPath(relPath)); err == nil {
+			if n := diff.CountConflicts(string(data)); n > 0 {
+				return gitReloadedMsg{err: fmt.Errorf("cannot stage %s: %d unresolved merge conflict(s) remain — press e to resolve", path.Base(relPath), n)}
+			}
+		}
 		if err := st.StageFile(context.Background(), relPath); err != nil {
 			return gitReloadedMsg{err: err}
 		}
 		return gitReloadedMsg{toast: "Staged " + path.Base(relPath)}
+	}
+}
+
+func (m *Model) saveCodeEditorCmd() tea.Cmd {
+	if err := m.codeEd.Save(); err != nil {
+		m.toastText = "Save failed: " + err.Error()
+		m.toastErr = true
+		return nil
+	}
+	relPath := m.codeEd.RelPath
+	remaining := m.codeEd.ConflictCount()
+	entry, hasEntry := m.findFileEntry("Merge Changes\x00" + relPath)
+	isMergeFile := hasEntry && entry.Section == "Merge Changes"
+
+	st, ok := m.source.(model.StageableSource)
+	if !ok {
+		m.toastText = "Saved " + path.Base(relPath)
+		m.toastErr = false
+		return nil
+	}
+
+	if isMergeFile && remaining == 0 {
+		return func() tea.Msg {
+			if err := st.StageFile(context.Background(), relPath); err != nil {
+				return gitReloadedMsg{err: err}
+			}
+			return gitReloadedMsg{toast: "Resolved & staged " + path.Base(relPath)}
+		}
+	}
+
+	toast := "Saved " + path.Base(relPath)
+	if remaining > 0 {
+		toast = fmt.Sprintf("Saved %s (%d conflict(s) remaining)", path.Base(relPath), remaining)
+	}
+	return func() tea.Msg {
+		if err := st.Reload(context.Background()); err != nil {
+			return gitReloadedMsg{err: err}
+		}
+		return gitReloadedMsg{toast: toast}
 	}
 }
 

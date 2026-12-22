@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	SectionMerge    = "Merge Changes"
 	SectionStaged   = "Staged Changes"
 	SectionUnstaged = "Changes"
 )
@@ -68,6 +69,7 @@ func NewDiffProvider(ctx context.Context, dir string, diffArgs []string) (*Provi
 }
 
 func loadWorkingTreeProvider(ctx context.Context, dir, branch string) (*Provider, error) {
+	unmergedRaw, _ := runGit(ctx, dir, "diff", "--name-only", "--diff-filter=U")
 	stagedRaw, err := runGit(ctx, dir, "diff", "--cached", "--no-color", "--find-renames", "-U3")
 	if err != nil {
 		return nil, fmt.Errorf("git diff --cached failed: %w", err)
@@ -86,10 +88,61 @@ func loadWorkingTreeProvider(ctx context.Context, dir, branch string) (*Provider
 		patches: make(map[string]string),
 	}
 
+	unmergedSet := make(map[string]bool)
+	for _, rel := range strings.Split(strings.TrimSpace(unmergedRaw), "\n") {
+		rel = strings.TrimSpace(rel)
+		if rel == "" || unmergedSet[rel] {
+			continue
+		}
+		unmergedSet[rel] = true
+
+		fullPath := filepath.Join(dir, rel)
+		conflicts := 0
+		if data, readErr := os.ReadFile(fullPath); readErr == nil {
+			conflicts = diff.CountConflicts(string(data))
+		}
+
+		// Produce a standard unified diff against HEAD so the diff viewer can render conflicted files cleanly.
+		patch, _ := runGit(ctx, dir, "diff", "--no-color", "-U3", "HEAD", "--", rel)
+		var entry model.FileEntry
+		if strings.TrimSpace(patch) != "" {
+			fd := diff.ParseSingleFilePatch(rel, model.StatusConflicted, patch)
+			entry = model.FileEntry{
+				Path:          rel,
+				Section:       SectionMerge,
+				Status:        model.StatusConflicted,
+				Additions:     fd.Additions,
+				Deletions:     fd.Deletions,
+				IsBinary:      fd.IsBinary,
+				ConflictCount: conflicts,
+				Patch:         patch,
+			}
+		} else {
+			synthPatch, adds, isBin := buildUntrackedPatch(rel, fullPath)
+			entry = model.FileEntry{
+				Path:          rel,
+				Section:       SectionMerge,
+				Status:        model.StatusConflicted,
+				Additions:     adds,
+				IsBinary:      isBin,
+				ConflictCount: conflicts,
+				Patch:         synthPatch,
+			}
+		}
+		p.files = append(p.files, entry)
+		p.patches[entry.Key()] = entry.Patch
+		if _, exists := p.patches[entry.Path]; !exists {
+			p.patches[entry.Path] = entry.Patch
+		}
+	}
+
 	appendSection := func(section, raw string) {
 		parsed := diff.ParseUnifiedDiff(raw)
 		patchMap := diff.SplitMultiFilePatches(raw)
 		for _, fd := range parsed {
+			if unmergedSet[fd.Path] {
+				continue
+			}
 			entry := model.FileEntry{
 				Path:      fd.Path,
 				OldPath:   fd.OldPath,

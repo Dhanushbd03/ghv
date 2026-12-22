@@ -56,3 +56,49 @@ func TestBuiltInEditorEditUndoSave(t *testing.T) {
 		t.Fatalf("expected non-empty rendered editor view")
 	}
 }
+
+func TestBuiltInEditorConflictResolutionHelpers(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "conflict.go")
+	src := "package main\n<<<<<<< HEAD\nconst x = 1\n=======\nconst x = 2\n>>>>>>> feat\n"
+	if err := os.WriteFile(fp, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hl := diff.NewHighlighter("onedark", 256)
+	ed := New(hl, 4)
+	if err := ed.LoadFile("repo", "conflict.go", fp, 1); err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if ed.ConflictCount() != 1 {
+		t.Fatalf("expected 1 conflict, got %d", ed.ConflictCount())
+	}
+
+	if !ed.JumpNextConflict(20) || ed.CursorRow != 1 {
+		t.Fatalf("expected JumpNextConflict to land on row 1, got %d", ed.CursorRow)
+	}
+
+	// Resolve with AcceptIncoming via ResolveActive, verify 0 conflicts remain, then Undo restores it.
+	if !ed.ResolveActive(diff.AcceptIncoming) {
+		t.Fatalf("expected ResolveActive to succeed")
+	}
+	if ed.ConflictCount() != 0 {
+		t.Fatalf("expected 0 conflicts after resolve, got %d", ed.ConflictCount())
+	}
+	if err := ed.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, _ := os.ReadFile(fp)
+	want := "package main\nconst x = 2\n"
+	if string(got) != want {
+		t.Fatalf("saved content = %q, want %q", string(got), want)
+	}
+
+	if !ed.Undo() || ed.ConflictCount() != 1 {
+		t.Fatalf("expected Undo to restore 1 conflict, got %d", ed.ConflictCount())
+	}
+	out := ed.Render(theme.DarkPlus(), 100, 20)
+	if len(out) == 0 {
+		t.Fatalf("expected non-empty conflict render")
+	}
+}

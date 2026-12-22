@@ -119,13 +119,23 @@ func (ft *FileTree) Rebuild() {
 			}
 			bySection[sec] = append(bySection[sec], f)
 		}
-		// Ensure "Staged Changes" always appears before "Changes" if both exist.
-		sort.SliceStable(sectionOrder, func(i, j int) bool {
-			if sectionOrder[i] == "Staged Changes" {
-				return true
+		// Ensure "Merge Changes" appears first, then "Staged Changes", then "Changes".
+		sectionRank := func(s string) int {
+			switch s {
+			case "Merge Changes":
+				return 0
+			case "Staged Changes":
+				return 1
+			case "Changes":
+				return 2
+			default:
+				return 3
 			}
-			if sectionOrder[j] == "Staged Changes" {
-				return false
+		}
+		sort.SliceStable(sectionOrder, func(i, j int) bool {
+			ri, rj := sectionRank(sectionOrder[i]), sectionRank(sectionOrder[j])
+			if ri != rj {
+				return ri < rj
 			}
 			return sectionOrder[i] < sectionOrder[j]
 		})
@@ -405,16 +415,21 @@ func (ft *FileTree) Render(p theme.Palette, title string, w, h int, focused bool
 		lbl := lipgloss.NewStyle().Foreground(muted).Background(bg).Render(fmt.Sprintf(" %d/%d viewed", viewed, total))
 		lines = append(lines, lipgloss.NewStyle().Background(bg).Width(w).Render(" "+bar+lbl))
 	} else {
-		stagedN, unstagedN := 0, 0
+		mergeN, stagedN, unstagedN := 0, 0, 0
 		for _, f := range ft.Files {
-			if f.Section == "Staged Changes" {
+			switch f.Section {
+			case "Merge Changes":
+				mergeN++
+			case "Staged Changes":
 				stagedN++
-			} else if f.Section == "Changes" {
+			case "Changes":
 				unstagedN++
 			}
 		}
 		summary := fmt.Sprintf(" %d changed files", total)
-		if stagedN > 0 || unstagedN > 0 {
+		if mergeN > 0 {
+			summary = fmt.Sprintf(" ⚡%d merge • %d staged • %d unstaged", mergeN, stagedN, unstagedN)
+		} else if stagedN > 0 || unstagedN > 0 {
 			summary = fmt.Sprintf(" %d staged • %d unstaged", stagedN, unstagedN)
 		}
 		lines = append(lines, lipgloss.NewStyle().Background(bg).Foreground(muted).Width(w).Render(truncateStr(summary, w)))
@@ -453,7 +468,10 @@ func (ft *FileTree) Render(p theme.Palette, title string, w, h int, focused bool
 				chev = "▸ "
 			}
 			secColor := lipgloss.Color(p.AccentAmber)
-			if row.FullPath == "Staged Changes" {
+			switch row.FullPath {
+			case "Merge Changes":
+				secColor = lipgloss.Color(p.AccentRed)
+			case "Staged Changes":
 				secColor = lipgloss.Color(p.AccentGreen)
 			}
 			if isSel {
@@ -481,6 +499,9 @@ func (ft *FileTree) Render(p theme.Palette, title string, w, h int, focused bool
 			icon := theme.FileIcon(f.Path, ft.NerdIcons)
 			stLetter := string(f.Status)
 			stats := fmt.Sprintf("+%d-%d", f.Additions, f.Deletions)
+			if f.ConflictCount > 0 {
+				stats = fmt.Sprintf("⚡%d", f.ConflictCount)
+			}
 			cmt := ""
 			if f.CommentCount > 0 {
 				cmt = fmt.Sprintf(" 💬%d", f.CommentCount)
@@ -501,7 +522,7 @@ func (ft *FileTree) Render(p theme.Palette, title string, w, h int, focused bool
 			switch f.Status {
 			case model.StatusAdded, model.StatusUntracked:
 				stColor = lipgloss.Color(p.AccentGreen)
-			case model.StatusDeleted:
+			case model.StatusDeleted, model.StatusConflicted:
 				stColor = lipgloss.Color(p.AccentRed)
 			case model.StatusRenamed:
 				stColor = lipgloss.Color(p.AccentBlue)

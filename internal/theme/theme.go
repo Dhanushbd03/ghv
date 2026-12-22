@@ -55,6 +55,14 @@ type Palette struct {
 	UnchangedBarBG string
 	UnchangedBarFG string
 
+	// Merge Conflict Highlighting (VS Code-style Current / Incoming / Base tints)
+	ConflictCurrentHeaderBG  string
+	ConflictCurrentBG        string
+	ConflictIncomingHeaderBG string
+	ConflictIncomingBG       string
+	ConflictBaseHeaderBG     string
+	ConflictBaseBG           string
+
 	// Inline Review Comments
 	CommentCardBG    string
 	CommentBorder    string
@@ -131,6 +139,13 @@ func DarkPlus() Palette {
 		UnchangedBarBG: "#252b33",
 		UnchangedBarFG: "#8ab4f8",
 
+		ConflictCurrentHeaderBG:  "#1f4f46",
+		ConflictCurrentBG:        "#193632",
+		ConflictIncomingHeaderBG: "#1f3f5c",
+		ConflictIncomingBG:       "#1a2b3c",
+		ConflictBaseHeaderBG:     "#4d3e1e",
+		ConflictBaseBG:           "#332b18",
+
 		CommentCardBG:    "#252526",
 		CommentBorder:    "#007acc",
 		CommentAuthorFG:  "#4fc1ff",
@@ -203,6 +218,13 @@ func LightPlus() Palette {
 		FillerFG:       "#d0d7de",
 		UnchangedBarBG: "#eef4fb",
 		UnchangedBarFG: "#0969da",
+
+		ConflictCurrentHeaderBG:  "#bce3db",
+		ConflictCurrentBG:        "#e4f5f1",
+		ConflictIncomingHeaderBG: "#bfd9f2",
+		ConflictIncomingBG:       "#e6f0fa",
+		ConflictBaseHeaderBG:     "#f2e2b6",
+		ConflictBaseBG:           "#fbf5e3",
 
 		CommentCardBG:    "#f6f8fa",
 		CommentBorder:    "#0969da",

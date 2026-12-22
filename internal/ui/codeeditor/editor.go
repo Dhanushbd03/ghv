@@ -28,6 +28,7 @@ type Model struct {
 	Highlighter *diff.Highlighter
 
 	Lines     []string
+	Conflicts []diff.ConflictBlock
 	CursorRow int // 0-indexed line
 	CursorCol int // 0-indexed rune column
 	ScrollY   int
@@ -67,6 +68,7 @@ func (m *Model) LoadFile(repoLabel, relPath, absPath string, targetLine int) err
 	m.Dirty = false
 	m.undoStack = nil
 	m.HScroll = 0
+	m.recomputeConflicts()
 
 	if targetLine < 1 {
 		targetLine = 1
@@ -78,6 +80,117 @@ func (m *Model) LoadFile(repoLabel, relPath, absPath string, targetLine int) err
 	m.CursorCol = 0
 	m.ScrollY = maxInt(0, m.CursorRow-8)
 	return nil
+}
+
+func (m *Model) recomputeConflicts() {
+	m.Conflicts = diff.ParseConflicts(m.Lines)
+}
+
+// ConflictCount returns the number of unresolved merge conflict blocks in the buffer.
+func (m *Model) ConflictCount() int {
+	return len(m.Conflicts)
+}
+
+// ActiveConflict returns the conflict block enclosing CursorRow, or the next conflict block
+// at or after CursorRow (wrapping around to the first block) if any conflicts exist.
+func (m *Model) ActiveConflict() (diff.ConflictBlock, int, bool) {
+	if len(m.Conflicts) == 0 {
+		return diff.ConflictBlock{}, -1, false
+	}
+	for i, b := range m.Conflicts {
+		if m.CursorRow >= b.StartLine && m.CursorRow <= b.EndLine {
+			return b, i, true
+		}
+	}
+	for i, b := range m.Conflicts {
+		if b.StartLine >= m.CursorRow {
+			return b, i, true
+		}
+	}
+	return m.Conflicts[0], 0, true
+}
+
+// ResolveBlock resolves conflict block at index idx using choice.
+func (m *Model) ResolveBlock(idx int, choice diff.ConflictChoice) bool {
+	if idx < 0 || idx >= len(m.Conflicts) {
+		return false
+	}
+	b := m.Conflicts[idx]
+	m.pushUndo()
+	m.Lines = diff.ResolveConflict(m.Lines, b, choice)
+	if len(m.Lines) == 0 {
+		m.Lines = []string{""}
+	}
+	m.CursorRow = minInt(b.StartLine, len(m.Lines)-1)
+	m.CursorCol = 0
+	m.Dirty = true
+	m.recomputeConflicts()
+	return true
+}
+
+// ResolveActive resolves the active (or nearest) merge conflict block using choice.
+func (m *Model) ResolveActive(choice diff.ConflictChoice) bool {
+	_, idx, ok := m.ActiveConflict()
+	if !ok {
+		return false
+	}
+	return m.ResolveBlock(idx, choice)
+}
+
+// ResolveAll resolves every merge conflict block in the buffer using choice.
+func (m *Model) ResolveAll(choice diff.ConflictChoice) int {
+	if len(m.Conflicts) == 0 {
+		return 0
+	}
+	m.pushUndo()
+	resolved, n := diff.ResolveAllConflicts(m.Lines, choice)
+	if len(resolved) == 0 {
+		resolved = []string{""}
+	}
+	m.Lines = resolved
+	m.CursorRow = minInt(m.CursorRow, len(m.Lines)-1)
+	m.clampCol()
+	m.Dirty = true
+	m.recomputeConflicts()
+	return n
+}
+
+// JumpNextConflict moves the cursor to the next merge conflict block.
+func (m *Model) JumpNextConflict(viewH int) bool {
+	if len(m.Conflicts) == 0 {
+		return false
+	}
+	for _, b := range m.Conflicts {
+		if b.StartLine > m.CursorRow {
+			m.CursorRow = b.StartLine
+			m.CursorCol = 0
+			m.ensureVisible(viewH, 80)
+			return true
+		}
+	}
+	m.CursorRow = m.Conflicts[0].StartLine
+	m.CursorCol = 0
+	m.ensureVisible(viewH, 80)
+	return true
+}
+
+// JumpPrevConflict moves the cursor to the previous merge conflict block.
+func (m *Model) JumpPrevConflict(viewH int) bool {
+	if len(m.Conflicts) == 0 {
+		return false
+	}
+	for i := len(m.Conflicts) - 1; i >= 0; i-- {
+		if m.Conflicts[i].StartLine < m.CursorRow {
+			m.CursorRow = m.Conflicts[i].StartLine
+			m.CursorCol = 0
+			m.ensureVisible(viewH, 80)
+			return true
+		}
+	}
+	m.CursorRow = m.Conflicts[len(m.Conflicts)-1].StartLine
+	m.CursorCol = 0
+	m.ensureVisible(viewH, 80)
+	return true
 }
 
 // Save writes the current buffer back to disk.
@@ -121,6 +234,7 @@ func (m *Model) Undo() bool {
 	m.CursorRow = last.cursorRow
 	m.CursorCol = last.cursorCol
 	m.Dirty = true
+	m.recomputeConflicts()
 	return true
 }
 
@@ -168,6 +282,16 @@ func (m *Model) HandleKey(msg tea.KeyMsg, viewH, viewW int) {
 		m.clampCol()
 	case "ctrl+z":
 		m.Undo()
+	case "alt+1":
+		m.ResolveActive(diff.AcceptCurrent)
+	case "alt+2":
+		m.ResolveActive(diff.AcceptIncoming)
+	case "alt+3":
+		m.ResolveActive(diff.AcceptBoth)
+	case "f7", "alt+down":
+		m.JumpNextConflict(viewH)
+	case "shift+f7", "alt+up":
+		m.JumpPrevConflict(viewH)
 	case "ctrl+d":
 		// Delete current line (VS Code / classic shortcut)
 		m.pushUndo()
@@ -234,6 +358,7 @@ func (m *Model) HandleKey(msg tea.KeyMsg, viewH, viewW int) {
 		}
 	}
 
+	m.recomputeConflicts()
 	m.ensureVisible(viewH, maxInt(10, viewW-8))
 }
 
@@ -249,7 +374,9 @@ func (m *Model) insertRunes(ins []rune) {
 }
 
 // ClickAt positions the cursor based on mouse coordinates relative to the editor body.
-func (m *Model) ClickAt(relX, relY int) {
+// If the user clicks an inline conflict CodeLens action on a "<<<<<<<" header line,
+// it resolves that conflict block and returns the action label ("current", "incoming", or "both").
+func (m *Model) ClickAt(relX, relY int) string {
 	row := m.ScrollY + relY
 	if row < 0 {
 		row = 0
@@ -260,6 +387,25 @@ func (m *Model) ClickAt(relX, relY int) {
 	m.CursorRow = row
 
 	const gutterW = 7
+	// Check if user clicked an inline conflict CodeLens button on a "<<<<<<<" header line.
+	if role, blkIdx := diff.ClassifyConflictLine(m.Conflicts, row); role == diff.RoleCurrentHeader {
+		lineCols := len([]rune(m.Lines[row]))
+		lensStart := gutterW + lineCols - m.HScroll + 2
+		// Inline lens text: "[1:Current] [2:Incoming] [3:Both]"
+		if relX >= lensStart && relX < lensStart+11 {
+			m.ResolveBlock(blkIdx, diff.AcceptCurrent)
+			return "current"
+		}
+		if relX >= lensStart+12 && relX < lensStart+24 {
+			m.ResolveBlock(blkIdx, diff.AcceptIncoming)
+			return "incoming"
+		}
+		if relX >= lensStart+25 && relX < lensStart+33 {
+			m.ResolveBlock(blkIdx, diff.AcceptBoth)
+			return "both"
+		}
+	}
+
 	visCol := m.HScroll + maxInt(0, relX-gutterW)
 	// Map visual column (accounting for tabs) back to rune index.
 	col := 0
@@ -277,6 +423,7 @@ func (m *Model) ClickAt(relX, relY int) {
 	}
 	m.CursorCol = runeIdx
 	m.clampCol()
+	return ""
 }
 
 // Scroll scrolls vertically by delta lines.
@@ -374,16 +521,49 @@ func (m *Model) Render(p theme.Palette, w, h int) string {
 		isCur := lineIdx == m.CursorRow
 		numColor := gutterFG
 		lineBG := p.EditorBG
+		role, _ := diff.ClassifyConflictLine(m.Conflicts, lineIdx)
+		switch role {
+		case diff.RoleCurrentHeader:
+			lineBG = p.ConflictCurrentHeaderBG
+		case diff.RoleCurrentBody:
+			lineBG = p.ConflictCurrentBG
+		case diff.RoleBaseHeader:
+			lineBG = p.ConflictBaseHeaderBG
+		case diff.RoleBaseBody:
+			lineBG = p.ConflictBaseBG
+		case diff.RoleSeparator:
+			lineBG = p.SidebarHoverBG
+		case diff.RoleIncomingBody:
+			lineBG = p.ConflictIncomingBG
+		case diff.RoleIncomingHeader:
+			lineBG = p.ConflictIncomingHeaderBG
+		}
 		if isCur {
 			numColor = lipgloss.Color(p.EditorFG)
-			lineBG = p.SidebarHoverBG
+			if role == diff.RoleNone {
+				lineBG = p.SidebarHoverBG
+			}
 		}
 
-		gutter := lipgloss.NewStyle().Background(gutterBG).Foreground(numColor).Bold(isCur).
-			Render(fmt.Sprintf(" %4d  ", lineIdx+1))
+		gutterMark := " "
+		switch role {
+		case diff.RoleCurrentHeader, diff.RoleCurrentBody:
+			gutterMark = "▌"
+			numColor = lipgloss.Color(p.AccentGreen)
+		case diff.RoleIncomingHeader, diff.RoleIncomingBody:
+			gutterMark = "▌"
+			numColor = lipgloss.Color(p.AccentBlue)
+		case diff.RoleBaseHeader, diff.RoleBaseBody:
+			gutterMark = "▌"
+			numColor = lipgloss.Color(p.AccentAmber)
+		}
+		gutter := lipgloss.NewStyle().Background(gutterBG).Foreground(numColor).Bold(isCur || role != diff.RoleNone).
+			Render(fmt.Sprintf("%s%4d  ", gutterMark, lineIdx+1))
 
 		var codeStr string
-		if isCur {
+		if role == diff.RoleCurrentHeader && !isCur {
+			codeStr = m.renderConflictHeaderLine(p, m.Lines[lineIdx], codeW, lineBG)
+		} else if isCur {
 			codeStr = m.renderCursorLine(p, m.Lines[lineIdx], codeW, lineBG)
 		} else {
 			codeStr = m.Highlighter.RenderLine(
@@ -395,6 +575,34 @@ func (m *Model) Render(p theme.Palette, w, h int) string {
 	}
 
 	return strings.Join(out[:h], "\n")
+}
+
+func (m *Model) renderConflictHeaderLine(p theme.Palette, rawLine string, codeW int, lineBG string) string {
+	const lens = "  [1:Current] [2:Incoming] [3:Both]"
+	bg := lipgloss.Color(lineBG)
+	hdrFG := lipgloss.Color(p.EditorFG)
+	lensFG := lipgloss.Color(p.AccentBlue)
+
+	hdrPart := rawLine
+	if m.HScroll > 0 {
+		r := []rune(hdrPart)
+		if m.HScroll < len(r) {
+			hdrPart = string(r[m.HScroll:])
+		} else {
+			hdrPart = ""
+		}
+	}
+	hdrLen := len([]rune(hdrPart))
+	lensLen := len([]rune(lens))
+	if hdrLen+lensLen > codeW {
+		full := truncateRunes(hdrPart+lens, codeW)
+		pad := maxInt(0, codeW-len([]rune(full)))
+		return lipgloss.NewStyle().Background(bg).Foreground(hdrFG).Bold(true).Render(full + strings.Repeat(" ", pad))
+	}
+	pad := codeW - hdrLen - lensLen
+	return lipgloss.NewStyle().Background(bg).Foreground(hdrFG).Bold(true).Render(hdrPart) +
+		lipgloss.NewStyle().Background(bg).Foreground(lensFG).Bold(true).Render(lens) +
+		lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", pad))
 }
 
 func (m *Model) renderCursorLine(p theme.Palette, rawLine string, codeW int, lineBG string) string {
@@ -450,13 +658,23 @@ func (m *Model) renderToolbar(p theme.Palette, w int) string {
 	if m.Dirty {
 		dirtyMark = " ● Modified"
 	}
-
+	conflictMark := ""
 	toolbar := " [Ctrl+S Save] [Ctrl+Z Undo] [Esc Back to Diff] "
-	avail := maxInt(8, w-len([]rune(toolbar))-len([]rune(dirtyMark))-2)
+	if n := len(m.Conflicts); n > 0 {
+		if n == 1 {
+			conflictMark = " ⚡ 1 conflict"
+		} else {
+			conflictMark = fmt.Sprintf(" ⚡ %d conflicts", n)
+		}
+		toolbar = " [Alt+1 Cur] [Alt+2 Inc] [Alt+3 Both] [F7 Next] [Ctrl+S Save] [Esc] "
+	}
+
+	avail := maxInt(8, w-len([]rune(toolbar))-len([]rune(dirtyMark))-len([]rune(conflictMark))-2)
 	left := " ✎ " + truncateRunes(crumbs, avail)
-	gap := maxInt(1, w-len([]rune(left))-len([]rune(dirtyMark))-len([]rune(toolbar)))
+	gap := maxInt(1, w-len([]rune(left))-len([]rune(dirtyMark))-len([]rune(conflictMark))-len([]rune(toolbar)))
 
 	leftStyled := lipgloss.NewStyle().Background(bg).Foreground(fg).Render(left) +
+		lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color(p.AccentRed)).Bold(true).Render(conflictMark) +
 		lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color(p.AccentAmber)).Bold(true).Render(dirtyMark) +
 		lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", gap))
 	rightStyled := lipgloss.NewStyle().Background(bg).Foreground(accent).Bold(true).Render(toolbar)
